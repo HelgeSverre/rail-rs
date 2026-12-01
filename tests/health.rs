@@ -68,6 +68,7 @@ async fn sweep_classifies_mirrors_without_fetching_the_target() -> Result<()> {
             health_interval: Duration::from_secs(3600),
             allow_private_targets: true,
             credentials: Default::default(),
+            enterprise: Default::default(),
         },
         Store::open(":memory:")?,
     )?;
@@ -80,6 +81,7 @@ async fn sweep_classifies_mirrors_without_fetching_the_target() -> Result<()> {
         mirrors: ["good", "reencoded", "interstitial", "hijacked"]
             .map(mirror)
             .to_vec(),
+        ..Link::default()
     })?;
 
     check_all(&state).await?;

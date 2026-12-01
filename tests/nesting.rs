@@ -36,6 +36,7 @@ fn start(
         // The test target lives on loopback.
         allow_private_targets: true,
         credentials: Default::default(),
+        enterprise: Default::default(),
     };
     let store = Store::open(":memory:")?;
     tokio::spawn(rail::serve(config, store, listener));

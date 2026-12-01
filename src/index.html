@@ -34,6 +34,7 @@
   <p class="sub">Redundant Array of Inexpensive Links. Your URL, shortened by several shorteners, load-balanced, for no reason.</p>
   <form id="f">
     <input id="u" type="url" required placeholder="https://example.com/a/perfectly/fine/url" autofocus>
+    <input id="k" type="password" placeholder="API key (Link Requester)" autocomplete="off" hidden>
     <button>Shorten redundantly</button>
   </form>
   <p class="meta" id="meta"></p>
@@ -43,14 +44,29 @@
   const INFO = /*RAIL_INFO*/null;
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   document.getElementById("meta").textContent =
-    `instance ${INFO.instance} · strategy ${INFO.strategy} · upstreams ${INFO.upstreams.join(", ") || "none (degraded leaf)"}`;
+    `instance ${INFO.instance} · strategy ${INFO.strategy} · upstreams ${INFO.upstreams.join(", ") || "none (degraded leaf)"}` +
+    (INFO.cab_approvals ? ` · Change Advisory Board: ${INFO.cab_approvals} approvals` : "");
+  const key = document.getElementById("k");
+  key.hidden = !INFO.auth;
+  try { key.value = sessionStorage.getItem("rail-key") || ""; } catch {}
   document.getElementById("f").addEventListener("submit", async (e) => {
     e.preventDefault();
     const out = document.getElementById("out");
     out.textContent = "Contacting an unreasonable number of shorteners…";
-    const res = await fetch("/api/shorten", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: document.getElementById("u").value }) });
+    const headers = { "content-type": "application/json" };
+    if (INFO.auth && key.value) {
+      headers.authorization = `Bearer ${key.value}`;
+      try { sessionStorage.setItem("rail-key", key.value); } catch {}
+    }
+    const res = await fetch("/api/shorten", { method: "POST", headers, body: JSON.stringify({ url: document.getElementById("u").value }) });
     const r = await res.json();
     if (!res.ok) { out.innerHTML = `<p class="bad">${esc(r.error)}</p>`; return; }
+    if (r.status === "pending_approval") {
+      out.innerHTML = `<p class="short">${esc(r.short_url)}</p>
+        <p>Submitted to the Change Advisory Board (${r.cab.approvals} of ${r.cab.required} approvals). The link answers 425 Too Early until then.</p>
+        <p class="meta">Approvers: POST /api/links/${esc(r.id)}/approve</p>`;
+      return;
+    }
     const rows = r.mirrors.map((m) => `<tr><td>${esc(m.upstream)}</td><td><a href="${esc(m.short_url)}">${esc(m.short_url)}</a></td></tr>`).join("");
     const failed = r.failed.map((f) => `<tr class="bad"><td>${esc(f.upstream)}</td><td>${esc(f.error)}</td></tr>`).join("");
     out.innerHTML = `

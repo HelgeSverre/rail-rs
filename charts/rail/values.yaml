@@ -25,6 +25,30 @@ resources:
 # `credentialsSecret`. The chart never creates the Secret.
 credentialsSecret: ""
 
+# Governance, compliance and observability, for every instance. An instance can override any
+# of these under its own `enterprise` key. Secrets (RAIL_API_KEYS, RAIL_PAGERDUTY_ROUTING_KEY,
+# RAIL_NESTED_TOKEN) go in `credentialsSecret`, never here.
+enterprise:
+  # ISO country code the cluster runs in, e.g. de.
+  region: ""
+  # any, eu, eea, or country codes (eu,gb). Instances whose vendors fall outside it refuse to start.
+  jurisdiction: any
+  # off (Degraded Mode), majority, or a number of healthy mirrors.
+  quorum: "off"
+  # Distinct Link Approvers a new link needs. Requires RAIL_API_KEYS with enough approvers.
+  cabApprovals: 0
+  # OTLP/HTTP collector, e.g. http://otel-collector.observability:4318.
+  otlpEndpoint: ""
+  # PagerDuty Events v2-compatible webhook. With only RAIL_PAGERDUTY_ROUTING_KEY set, events go
+  # to PagerDuty.
+  alertWebhook: ""
+  # text or json.
+  logFormat: ""
+
+metrics:
+  # Add prometheus.io/* annotations to every pod.
+  scrapeAnnotations: true
+
 # The topology. Upstreams are shortener names (is.gd, tinyurl, da.gd, spoo.me, ...; see the README) or
 # `rail:<instance>` to reference another instance in this release. Cycles are allowed to
 # deploy, and RAIL refuses them at runtime, as is tradition.

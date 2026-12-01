@@ -21,6 +21,54 @@ pub enum Strategy {
     Fastest,
 }
 
+/// How many healthy mirrors a link needs before this tier will redirect it. Below the quorum
+/// the tier fails closed with 503 instead of entering Degraded Mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Quorum {
+    /// Degraded Mode, as before: with no healthy mirror, redirect to the destination directly.
+    #[default]
+    Off,
+    AtLeast(usize),
+    /// More than half of the link's mirrors.
+    Majority,
+}
+
+impl Quorum {
+    /// Healthy mirrors required for a link with `mirrors` mirrors.
+    pub fn required(self, mirrors: usize) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::AtLeast(n) => n,
+            Self::Majority => mirrors / 2 + 1,
+        }
+    }
+}
+
+impl std::str::FromStr for Quorum {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "off" | "0" => Ok(Self::Off),
+            "majority" => Ok(Self::Majority),
+            n => n
+                .parse()
+                .map(Self::AtLeast)
+                .map_err(|_| format!("quorum must be off, majority or a number, got {n:?}")),
+        }
+    }
+}
+
+impl std::fmt::Display for Quorum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::AtLeast(n) => write!(f, "{n}"),
+            Self::Majority => f.write_str("majority"),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Balancer {
     strategy: Strategy,
@@ -113,6 +161,20 @@ mod tests {
                 .upstream,
             "da.gd"
         );
+    }
+
+    #[test]
+    fn quorum_requirements() {
+        assert_eq!(Quorum::Off.required(5), 0);
+        assert_eq!(Quorum::Majority.required(4), 3);
+        assert_eq!(Quorum::Majority.required(5), 3);
+        assert_eq!(
+            Quorum::Majority.required(0),
+            1,
+            "no mirrors never makes a majority"
+        );
+        assert_eq!("2".parse::<Quorum>(), Ok(Quorum::AtLeast(2)));
+        assert!("most".parse::<Quorum>().is_err());
     }
 
     #[test]

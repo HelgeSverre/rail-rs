@@ -213,7 +213,7 @@ pub struct Credentials(BTreeMap<&'static str, String>);
 
 impl Credentials {
     /// Every secret RAIL knows how to use.
-    pub const VARS: [&'static str; 14] = [
+    pub const VARS: [&'static str; 15] = [
         "RAIL_TINYURL_TOKEN",
         "RAIL_YOURLS_SIGNATURE",
         "RAIL_XGD_KEY",
@@ -228,6 +228,8 @@ impl Credentials {
         "RAIL_LINKLY_WORKSPACE",
         "RAIL_KUTT_KEY",
         "RAIL_SHLINK_KEY",
+        // Optional: bearer token for nested RAIL tiers that enforce RBAC.
+        NESTED_TOKEN,
     ];
 
     /// Collect every known secret from `lookup` (normally the process environment). Empty
@@ -267,6 +269,9 @@ impl fmt::Debug for Credentials {
     }
 }
 
+/// Bearer token sent to nested RAIL tiers, for tiers that enforce RBAC.
+pub const NESTED_TOKEN: &str = "RAIL_NESTED_TOKEN";
+
 /// Everything an upstream needs to mint a link.
 #[derive(Debug, Clone)]
 pub struct ShortenContext {
@@ -275,6 +280,8 @@ pub struct ShortenContext {
     /// RAILs so a loop terminates even when cycle detection misses it.
     pub chain: Arc<Vec<String>>,
     pub credentials: Arc<Credentials>,
+    /// W3C trace context of the span minting this link, forwarded to nested RAILs.
+    pub traceparent: Option<String>,
 }
 
 /// Comma-separated ids of the RAIL instances a shorten request has already passed through.
@@ -288,6 +295,8 @@ pub struct ShortenRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct RailShortenResponse {
     short_url: String,
+    #[serde(default)]
+    status: Option<String>,
 }
 
 /// Where the hosted vendors' APIs live. Tests point these at a mock.
@@ -507,16 +516,28 @@ impl Upstream {
                 pick(&vendor, &api_json(&vendor, request).await?, "/shortUrl")?
             }
             Self::Rail(base) => {
-                client
+                let mut request = client
                     .post(base.join("api/shorten")?)
                     .header(X_RAIL_CHAIN, ctx.chain.join(","))
-                    .json(&ShortenRequest { url: target })
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json::<RailShortenResponse>()
-                    .await?
-                    .short_url
+                    .json(&ShortenRequest { url: target });
+                if let Some(traceparent) = &ctx.traceparent {
+                    request = request.header(crate::otel::TRACEPARENT, traceparent);
+                }
+                if let Some(token) = ctx.credentials.get(NESTED_TOKEN) {
+                    request = request.bearer_auth(token);
+                }
+                let response = request.send().await?;
+                let status = response.status();
+                if !status.is_success() {
+                    let body: Value = response.json().await.unwrap_or_default();
+                    bail!("{self} answered {status}: {}", message(&body));
+                }
+                let minted: RailShortenResponse = response.json().await?;
+                ensure!(
+                    minted.status.as_deref() != Some("pending_approval"),
+                    "{self} is holding the link for Change Advisory Board approval"
+                );
+                minted.short_url
             }
         };
         let short = raw.trim();
@@ -845,6 +866,7 @@ mod tests {
             client: Client::new(),
             chain: Arc::default(),
             credentials: Arc::new(credentials),
+            traceparent: None,
         }
     }
 

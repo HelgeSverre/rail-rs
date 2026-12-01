@@ -49,6 +49,12 @@ spec:
     metadata:
       labels:
         {{- include "rail.labels" $ctx | nindent 8 }}
+      {{- if $root.Values.metrics.scrapeAnnotations }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $root.Values.port | quote }}
+        prometheus.io/path: /metrics
+      {{- end }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -74,6 +80,29 @@ spec:
               value: {{ $instance.strategy | default $root.Values.defaultStrategy | quote }}
             - name: RAIL_HEALTH_INTERVAL
               value: {{ $root.Values.healthInterval | quote }}
+            {{- $enterprise := merge (deepCopy ($instance.enterprise | default dict)) $root.Values.enterprise }}
+            {{- with $enterprise.region }}
+            - name: RAIL_REGION
+              value: {{ . | quote }}
+            {{- end }}
+            - name: RAIL_JURISDICTION
+              value: {{ $enterprise.jurisdiction | default "any" | quote }}
+            - name: RAIL_QUORUM
+              value: {{ $enterprise.quorum | default "off" | quote }}
+            - name: RAIL_CAB_APPROVALS
+              value: {{ $enterprise.cabApprovals | default 0 | quote }}
+            {{- with $enterprise.otlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $enterprise.alertWebhook }}
+            - name: RAIL_ALERT_WEBHOOK
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $enterprise.logFormat }}
+            - name: RAIL_LOG_FORMAT
+              value: {{ . | quote }}
+            {{- end }}
           {{- with ($instance.credentialsSecret | default $root.Values.credentialsSecret) }}
           envFrom:
             - secretRef:
@@ -83,7 +112,7 @@ spec:
             - name: http
               containerPort: {{ $root.Values.port }}
           readinessProbe:
-            httpGet: { path: /healthz, port: http }
+            httpGet: { path: /readyz, port: http }
             periodSeconds: 5
           livenessProbe:
             httpGet: { path: /healthz, port: http }

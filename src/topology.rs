@@ -23,6 +23,12 @@ pub struct Topology {
     pub instance: String,
     pub public_url: Url,
     pub upstreams: Vec<String>,
+    /// ISO country this tier (and any self-hosted vendor it uses) runs in, if declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// The jurisdiction this tier enforces on its own fan-out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jurisdiction: Option<String>,
 }
 
 impl Topology {
@@ -117,6 +123,8 @@ pub enum TreeNode {
     Rail {
         instance: String,
         public_url: Url,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
         upstreams: Vec<TreeNode>,
     },
     Cycle {
@@ -183,6 +191,7 @@ impl Walk<'_> {
         TreeNode::Rail {
             instance: root.instance,
             public_url: root.public_url,
+            region: root.region,
             upstreams,
         }
     }
@@ -213,6 +222,8 @@ mod tests {
                         .map(|u| format!("rail+{}", url(u)))
                         .chain(["is.gd".into()])
                         .collect(),
+                    region: None,
+                    jurisdiction: None,
                 };
                 (url(node), topology)
             })

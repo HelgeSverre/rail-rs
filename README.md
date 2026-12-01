@@ -43,6 +43,7 @@ another RAIL deployment. We call this **Recursive Redundancy™**.
 - [Getting started](#getting-started)
 - [Configuration](#configuration)
 - [API reference](#api-reference)
+- [Enterprise features](#enterprise-features)
 - [Operational considerations](#operational-considerations)
 - [Frequently asked questions](#frequently-asked-questions)
 - [Development](#development)
@@ -59,6 +60,9 @@ another RAIL deployment. We call this **Recursive Redundancy™**.
 | **Deployment targets** | Bare metal, Docker, Docker Compose, Kubernetes |
 | **Infrastructure as Code** | Terraform provider |
 | **Persistence** | SQLite, one per tier, for isolation |
+| **Governance** | RBAC, Change Advisory Board, tamper-evident audit log replicated across tiers |
+| **Compliance** | Data residency enforced recursively through every nested tier. GDPR erasure, partially |
+| **Observability** | OpenTelemetry traces across tiers, Prometheus metrics, PagerDuty incidents |
 | **Vendor lock-in** | None. Lock-in to five vendors at once, simultaneously |
 
 ## The problem
@@ -147,7 +151,9 @@ rail --version
 | macOS Intel | `x86_64-apple-darwin` |
 | macOS Apple Silicon | `aarch64-apple-darwin` |
 
-Each archive is accompanied by a `.sha256` checksum. Verify it. Your auditors will ask.
+Each archive is accompanied by a `.sha256` checksum, a Sigstore signature bundle and SLSA build
+provenance, and every release carries a CycloneDX SBOM. Your auditors will ask; see
+[SECURITY.md](SECURITY.md#verifying-releases) for what to tell them.
 
 ### From source
 
@@ -235,6 +241,21 @@ instances:
     upstreams: [x.gd, cutt.ly, is.gd]
 ```
 
+Governance, compliance and observability settings live under `enterprise` (for the release) or
+under an instance's own `enterprise` key. Secrets (`RAIL_API_KEYS`, `RAIL_PAGERDUTY_ROUTING_KEY`,
+`RAIL_NESTED_TOKEN`) belong in `credentialsSecret`.
+
+```yaml
+enterprise:
+  region: de
+  jurisdiction: eu
+  otlpEndpoint: http://otel-collector.observability:4318
+instances:
+  - name: edge
+    upstreams: [rail:leaf, cutt.ly]
+    enterprise: { quorum: majority, cabApprovals: 2 }
+```
+
 `replicas` is fixed at 1 because every tier keeps its own database. RAIL scales horizontally
 through vertical nesting.
 
@@ -314,6 +335,16 @@ Every option can be set by flag or environment variable.
 | `--db` | `RAIL_DB` | `rail.db` | SQLite database path |
 | `--health-interval` | `RAIL_HEALTH_INTERVAL` | `300` | Seconds between verification sweeps |
 | `--allow-private-targets` | `RAIL_ALLOW_PRIVATE_TARGETS` | off | Accept destinations on loopback, private and link-local addresses |
+| `--region` | `RAIL_REGION` | | ISO country code this tier runs in; see [Data residency](#data-residency) |
+| `--jurisdiction` | `RAIL_JURISDICTION` | `any` | `any`, `eu`, `eea`, or country codes (`eu,gb`) |
+| `--api-key` | `RAIL_API_KEYS` | | `name:role[+role]:secret`, comma-separated in the environment; see [Access control](#access-control) |
+| `--cab-approvals` | `RAIL_CAB_APPROVALS` | `0` | Approvals a new link needs; see [Change Advisory Board](#change-advisory-board) |
+| `--quorum` | `RAIL_QUORUM` | `off` | `off`, `majority` or a number; see [Quorum](#quorum) |
+| `--otlp-endpoint` | `OTEL_EXPORTER_OTLP_ENDPOINT` | | OTLP/HTTP collector, e.g. `http://localhost:4318` |
+| `--alert-webhook` | `RAIL_ALERT_WEBHOOK` | | URL for incident events (PagerDuty Events v2 format) |
+| `--pagerduty-routing-key` | `RAIL_PAGERDUTY_ROUTING_KEY` | | PagerDuty routing key. Without `--alert-webhook`, events go to PagerDuty |
+| `--log-format` | `RAIL_LOG_FORMAT` | `text` | `text` or `json` |
+| | `RAIL_NESTED_TOKEN` | | Bearer token sent to nested tiers that enforce RBAC |
 | `--tinyurl-token` | `RAIL_TINYURL_TOKEN` | | Token for the `tinyurl-api` vendor |
 | `--yourls-signature` | `RAIL_YOURLS_SIGNATURE` | | Signature token for `yourls+` vendors |
 | | `RAIL_*_KEY`, `RAIL_*_TOKEN` | | Credentials for licensed vendors; see [Licensed vendors](#licensed-vendors) |
@@ -399,7 +430,161 @@ warning pages. goo.gl no longer issues links.
 | `GET` | `/api/links` | All links held by this tier |
 | `GET` | `/api/topology` | This tier and its direct upstreams |
 | `GET` | `/api/tree` | The complete balancer hierarchy, resolved recursively, with cycles annotated |
+| `POST` | `/api/links/{id}/approve` | Change Advisory Board approval. Link Approver |
+| `DELETE` | `/api/links/{id}` | GDPR erasure, cascading through nested tiers. Data Protection Officer |
+| `GET` | `/api/audit` | Audit log, oldest first (`?after=<seq>&limit=<n>`). Link Auditor |
+| `GET` | `/api/audit/verify` | Recompute the audit log's hash chain. `409` if broken. Link Auditor |
+| `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/healthz` | Liveness |
+| `GET` | `/readyz` | Readiness: the database answers and the sweep is not stalled |
+
+With RBAC on, `POST /api/shorten` needs a Link Requester and `GET /api/links` a Link Auditor.
+Redirects, `/info`, `/trace` and `/qr` stay public.
+
+## Enterprise features
+
+Every feature below is off by default and tested offline in `tests/enterprise.rs`.
+
+### Data residency
+
+Shortening a URL hands it to every vendor in the tier, and to every vendor of every nested tier.
+`--jurisdiction eu` limits that to vendors operated inside the EU.
+
+- At startup, a tier refuses to run with a vendor outside its jurisdiction:
+  `jurisdiction eu does not permit: clck.ru (ru), tinyurl (us)`.
+- At provisioning time, a tier walks the whole subtree of each nested RAIL upstream through
+  `/api/tree` and excludes any upstream that reaches outside the jurisdiction, however deep. A
+  nested tier that declares no `--region` is excluded, because it cannot be placed.
+- Self-hosted vendors (YOURLS, Kutt, Shlink) are placed in their tier's `--region`.
+
+Vendors are placed by the country their operator is established in:
+
+| Region | Vendors |
+| --- | --- |
+| `gb` | is.gd, v.gd |
+| `us` | tinyurl, tinyurl-api, dub, bitly, postman-echo |
+| `ru` | clck.ru, rlu.ru |
+| `pl` | cutt.ly |
+| `ie` | rebrandly |
+| `au` | linkly |
+| Unknown | da.gd, ulvis, spoo.me, httpbin.dev, x.gd, short.io, t.ly |
+
+A vendor RAIL cannot place is outside every jurisdiction. An EU-only Pyramid therefore has two
+vendors: Cuttly, at 30 links a month, and Rebrandly, at 10. This table is not legal advice.
+
+### Distributed tracing
+
+With `--otlp-endpoint` (or the standard `OTEL_EXPORTER_OTLP_ENDPOINT`), every tier exports spans
+over OTLP/HTTP, and one click becomes one trace across every tier it passes through.
+
+Between tiers the W3C `traceparent` travels in a header for provisioning, verification sweeps and
+`rail trace`. Browsers don't forward headers across redirects, so when a tier redirects to another
+RAIL tier it appends `?traceparent=…` to the `Location`. Third-party vendors never see it. Every
+response carries `X-Rail-Trace-Id`.
+
+`rail trace` exports too, with a client span per hop:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 rail trace http://edge.rail.localhost:8080/Y4BCXFY
+```
+
+### Metrics
+
+`GET /metrics` serves Prometheus metrics: redirects by vendor, Degraded Mode redirects, mints and
+mint latency by vendor, evictions and recoveries, sweep duration, headroom per mirror, quorum
+refusals, CAB holds, access denials, audit events and jurisdiction exclusions.
+
+### Incident response
+
+When a sweep evicts a mirror, RAIL sends a PagerDuty Events v2 `trigger`, keyed by tier, link
+and vendor. Severity is `error`, or `critical` when the link has no healthy mirror left and has
+entered Degraded Mode. Recovery sends `resolve` for the same incident. Set
+`--pagerduty-routing-key` to page PagerDuty, or `--alert-webhook` to send the same payload
+elsewhere. TinyURL being slow will page someone at 3am.
+
+### Access control
+
+`--api-key name:role[+role]:secret` turns on RBAC. Callers present `Authorization: Bearer
+<secret>`.
+
+| Role | May |
+| --- | --- |
+| `requester` (Link Requester) | Provision links |
+| `approver` (Link Approver) | Approve links for the Change Advisory Board |
+| `auditor` (Link Auditor) | Read the link inventory and the audit log |
+| `dpo` (Data Protection Officer) | Erase links |
+| `admin` | All of the above |
+
+Redirects stay public: a poster cannot present a bearer token. A tier calling a nested tier that
+enforces RBAC sends `RAIL_NESTED_TOKEN`.
+
+### Change Advisory Board
+
+With `--cab-approvals 2`, a new link is stored but not fanned out. It answers `425 Too Early`
+("awaiting Change Advisory Board approval (0 of 2)") until two distinct Link Approvers
+`POST /api/links/{id}/approve`. The final approval fans it out to the vendors. Nobody may approve
+a link they requested. A tier refuses to start with fewer approver keys than approvals required.
+
+A nested tier with a CAB holds its link for approval, and the tier above records that upstream as
+failed rather than keep a mirror that answers 425.
+
+### Audit log
+
+Every tier appends to a tamper-evident audit log in its database: links provisioned, reused,
+submitted, approved and erased; mirrors evicted and recovered; access denied. Each entry's
+SHA-256 hash covers its contents and the previous entry's hash, so editing or deleting any entry
+breaks every hash after it.
+
+Entries carry the W3C trace id of the request that caused them as `event_id`. A link provisioned
+through The Pyramid is therefore recorded under the same `event_id` in the audit log of every
+tier it passed through: the audit log is replicated across tiers.
+
+```sh
+curl -s localhost:8080/api/audit/verify    # {"ok":true,"entries":42}
+rail audit verify --db /data/rail.db       # offline, exits non-zero if the chain is broken
+rail audit log --db /data/rail.db          # JSON lines
+```
+
+### Quorum
+
+`--quorum majority` (or a number) makes a tier redirect a link only while enough of its mirrors
+are healthy. Below the quorum it answers `503` with `Retry-After` instead of entering Degraded
+Mode: fail closed. A link with no mirrors never has a majority.
+
+### Erasure
+
+`DELETE /api/links/{id}` erases a link from the tier and, for every mirror that is another RAIL
+tier, asks that tier to erase its copy, recursively. The report lists what happened at each vendor:
+
+- RAIL tiers erase their copy.
+- Anonymous vendors (is.gd, TinyURL, ...) have no account to ask; their mirrors stay live.
+- Licensed vendors: RAIL does not call their deletion APIs; delete the link in the vendor's
+  dashboard.
+
+The audit log keeps its earlier entries, which contain the destination. Removing them would break
+the hash chain, which is evidence tampering. The `link.erased` entry records only the
+destination's SHA-256.
+
+A nested tier reuses one link per destination, so erasure through one parent also removes the
+nested link another parent's mirror points at. That parent's next sweep evicts the mirror.
+
+### Observability stack
+
+`compose.observability.yaml` adds Jaeger, Prometheus, Grafana and a fake PagerDuty to The
+Pyramid:
+
+```sh
+docker compose -f compose.yaml -f compose.observability.yaml up -d --build --wait
+```
+
+| Service | URL |
+| --- | --- |
+| Jaeger | `http://localhost:16686` |
+| Grafana (dashboard "RAIL Link Resilience") | `http://localhost:3000` |
+| Prometheus | `http://localhost:9090` |
+| PagerDuty (fake) | `docker compose logs -f pagerduty` |
+
+Add `-f compose.ci.yaml` to run it all offline.
 
 ## Operational considerations
 
@@ -489,12 +674,13 @@ contact third-party vendors. CI additionally verifies:
 | Job | Scope |
 | --- | --- |
 | Rust | fmt, clippy and tests on Linux and macOS |
+| Supply chain | `cargo deny`: advisories, licenses, banned and unknown sources |
 | Helm chart | `helm lint --strict`, kubeconform schema validation with and without ingress, topology validation |
 | Pyramid (docker compose) | six-tier offline deployment, traced end to end |
 | Pyramid (kind) | six-tier offline Kubernetes deployment, verified with `helm test` |
 
-Releases are cut by pushing a `v*` tag, which publishes binaries, a multi-architecture container
-image and the Helm chart.
+Releases are cut by pushing a `v*` tag, which publishes signed binaries with build provenance, an
+SBOM, a signed multi-architecture container image and the Helm chart.
 
 ## Acknowledgements
 
