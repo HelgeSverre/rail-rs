@@ -1,0 +1,54 @@
+# Observability overlay for The Pyramid: every tier exports traces to Jaeger, Prometheus scrapes
+# every tier's /metrics, Grafana shows the dashboard, and evictions page a fake PagerDuty.
+#
+#   docker compose -f compose.yaml -f compose.observability.yaml up -d --build --wait
+#
+#   Jaeger      http://localhost:16686   (service "rail:edge", or any tier)
+#   Grafana     http://localhost:3000    (dashboard "RAIL Link Resilience")
+#   Prometheus  http://localhost:9090
+#   PagerDuty   docker compose logs -f pagerduty
+#
+# Combine with compose.ci.yaml to run all of it offline.
+
+x-observed: &observed
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  RAIL_ALERT_WEBHOOK: http://pagerduty:8080/v2/enqueue
+  RAIL_PAGERDUTY_ROUTING_KEY: demo-routing-key
+  RAIL_LOG_FORMAT: json
+
+services:
+  leaf-a: { environment: *observed, depends_on: [jaeger] }
+  leaf-b: { environment: *observed, depends_on: [jaeger] }
+  leaf-c: { environment: *observed, depends_on: [jaeger] }
+  mid-1: { environment: *observed }
+  mid-2: { environment: *observed }
+  edge: { environment: *observed }
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports: ["16686:16686", "4318:4318"]
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command: [--config.file=/etc/prometheus/prometheus.yml, --web.enable-lifecycle]
+    volumes: ["./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:13.3.1
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/rail.json
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus, jaeger]
+
+  # Prints every incident event it receives. Point RAIL_PAGERDUTY_ROUTING_KEY at a real
+  # PagerDuty service and drop RAIL_ALERT_WEBHOOK to page a human instead.
+  pagerduty:
+    image: mendhak/http-https-echo:43
+    environment: { LOG_IGNORE_PATH: /healthz }
