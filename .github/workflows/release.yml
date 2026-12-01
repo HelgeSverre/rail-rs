@@ -23,6 +23,10 @@ jobs:
           - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: aarch64-apple-darwin, os: macos-latest }
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -40,17 +44,46 @@ jobs:
           cp "target/${{ matrix.target }}/release/rail" README.md LICENSE "$name/"
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: SLSA build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: rail-${{ matrix.target }}.tar.gz
+      - uses: sigstore/cosign-installer@v4
+      - name: Sign with Sigstore (keyless)
+        shell: bash
+        run: |
+          cosign sign-blob --yes \
+            --bundle "rail-${{ matrix.target }}.tar.gz.sigstore.json" \
+            "rail-${{ matrix.target }}.tar.gz"
       - uses: actions/upload-artifact@v7
         with:
           name: rail-${{ matrix.target }}
           path: rail-${{ matrix.target }}.tar.gz*
           if-no-files-found: error
 
+  sbom:
+    name: SBOM (CycloneDX)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: rail.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rail-sbom
+          path: rail.cdx.json
+          if-no-files-found: error
+
   # One job creates the release: four matrix jobs racing to create it can fail with
   # "already_exists" and generate the notes four times.
   release:
     name: GitHub release
-    needs: binaries
+    needs: [binaries, sbom]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -64,6 +97,8 @@ jobs:
           files: |
             rail-*.tar.gz
             rail-*.tar.gz.sha256
+            rail-*.tar.gz.sigstore.json
+            rail.cdx.json
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
 
@@ -100,6 +135,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
     steps:
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -108,6 +147,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Merge architectures
+        id: merge
         run: |
           version="${GITHUB_REF_NAME#v}"
           tags=(-t "$IMAGE:$version")
@@ -115,6 +155,17 @@ jobs:
           [[ "$version" == *-* ]] || tags+=(-t "$IMAGE:latest")
           docker buildx imagetools create "${tags[@]}" \
             "$IMAGE:${GITHUB_REF_NAME}-amd64" "$IMAGE:${GITHUB_REF_NAME}-arm64"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$version" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@v4
+      - name: Sign image with Sigstore (keyless)
+        run: cosign sign --yes "$IMAGE@${{ steps.merge.outputs.digest }}"
+      - name: SLSA build provenance for the image
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
 
   chart:
     name: Helm chart (OCI)
